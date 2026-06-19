@@ -1,31 +1,30 @@
 """
-probe_sync.py  —  Probe + multi-brand data logger synchronisation and visualiser.
+probe_sync.py — Universal probe + data logger synchroniser and visualiser.
 
-Run with no arguments to open the graphical interface:
+This version detects the timestamp and temperature columns AUTOMATICALLY for
+almost any data logger export, with no per-brand configuration. It works by
+analysing the data itself rather than matching hard-coded column names:
+
+  * The timestamp column is found by testing which column's values actually
+    parse as dates/times (or as elapsed MM:SS for the Additel 286 probe).
+  * The temperature column is found by scoring every column on how
+    temperature-like its NAME is (Temp, C, Celsius...) and how
+    temperature-like its VALUES are (numbers in a plausible deg-C range), while
+    penalising humidity / pressure / dew-point / ohms / statistics columns.
+
+Run with no arguments for the graphical interface:
     python probe_sync.py
 
-Or pass arguments directly for scripting / automation:
-    python probe_sync.py --probe probe.csv --devices a.csv b.csv \\
-                         --start "2024-06-01 14:00:00" --output chart.html
-
-Supported file types
----------------------
-  .csv  Comma-separated values (most brands)
-  .txt  Comma-separated text (same parsing as .csv)
-  .xlsx Excel workbook (Omega OM-CP and compatible)
-
-Adding support for a new logger brand
---------------------------------------
-  Open logger_formats.json (same folder as this script) and add an entry.
-  No changes to this file are required.
+Or pass arguments for scripting:
+    python probe_sync.py --probe probe.csv --devices a.csv b.xlsx \
+                         --start "2026-05-21 22:58:35" --output chart.html
 
 Dependencies:
     pip install pandas plotly openpyxl
-    tkinter ships with Python (install python3-tk on Linux if needed)
+    tkinter ships with Python (install python3-tk on Linux if missing)
 """
 
-# ── Standard library ──────────────────────────────────────────────────────────
-import json
+# -- Standard library ----------------------------------------------------------
 import os
 import re
 import sys
@@ -33,11 +32,18 @@ import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# ── Third-party ───────────────────────────────────────────────────────────────
+# -- Third-party ---------------------------------------------------------------
 import pandas as pd
-import plotly.graph_objects as go
 
-# ── Optional GUI ───────────────────────────────────────────────────────────────
+# Plotly is only needed when actually building a chart; import lazily so the
+# detection logic can be imported/tested without it installed.
+try:
+    import plotly.graph_objects as go
+    HAS_PLOTLY = True
+except ImportError:
+    HAS_PLOTLY = False
+
+# -- Optional GUI --------------------------------------------------------------
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -46,102 +52,17 @@ except ImportError:
     HAS_TK = False
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 1 — FORMAT REGISTRY
-# ══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
+# SECTION 1 -- LOW-LEVEL FILE READING
+# Helpers that read any CSV/TXT/XLSX into a clean pandas DataFrame, skipping
+# whatever metadata preamble the brand happens to prepend.
+# ==============================================================================
 
-FORMATS_FILE = Path(__file__).parent / "logger_formats.json"
-
-_DEFAULT_FORMATS = {
-    "easylog": {
-        "description": "Lascar EasyLog / Omega OM-EL-USB",
-        "signature":   ["Logger Name:"],
-        "date_col":    "Date (DD/MM/YYYY)",
-        "time_col":    "Time (HH:mm:ss)",
-        "value_col":   "Temperature (\u00b0C)",
-        "dayfirst":    True,
-    },
-    "madgetech": {
-        "description": "MadgeTech 4 Data Logger Software",
-        "signature":   ["Reading #,Date,Time", "Device Name,Model,Serial Number"],
-        "date_col":    "Date",
-        "time_col":    "Time",
-        "value_col":   "Temperature, \u00b0C",
-        "dayfirst":    False,
-    },
-    "reed": {
-        "description": "Reed Instruments data loggers",
-        "signature":   ["Device: Reed"],
-        "time_col":    "Date/Time",
-        "value_col":   "Temperature (\u00b0C)",
-        "dayfirst":    False,
-    },
-    "vaisala": {
-        "description": "Vaisala vLog software",
-        "signature":   ["Vaisala vLog"],
-        "time_col":    "Date/Time",
-        "value_col":   "Temperature (\u00b0C)",
-        "dayfirst":    False,
-    },
-    "hobo_onset": {
-        "description": "HOBO / Onset USB data logger",
-        "signature":   ["Plot Title:"],
-        # Column names embed the serial number so we use prefix matching.
-        # The actual column will be e.g. "Date Time, GMT-04:00" and
-        # "Temp, °C (LGR S/N: ...)" — _find_column() matches by prefix.
-        "time_col":    "Date Time",
-        "value_col":   "Temp, \u00b0C",
-        "datetime_format": "%m/%d/%y %I:%M:%S %p",
-    },
-    "onset_celsius_txt": {
-        "description": "Generic CSV/TXT logger with Celsius column",
-        "signature":   ["Celsius("],
-        # First column is a row-number with a device-name header — ignored.
-        # Time column is "Time", value column starts with "Celsius".
-        "time_col":    "Time",
-        "value_col":   "Celsius",
-    },
-    "omega_omcp_xlsx": {
-        "description": "Omega OM-CP data logger (Excel export)",
-        "signature":   ["OM-CP-"],
-        # Date column contains full datetime objects — used directly.
-        "time_col":    "Date",
-        "value_col":   "Temperature (\u00b0C)",
-        "xlsx":        True,
-    },
-}
-
-def load_registry() -> dict:
-    """
-    Load format registry from logger_formats.json.
-    Creates the file with built-in defaults if it does not exist.
-    '_comment' keys are stripped so only real format entries remain.
-    """
-    if not FORMATS_FILE.exists():
-        FORMATS_FILE.write_text(
-            json.dumps(_DEFAULT_FORMATS, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        print(f"Created default format registry: {FORMATS_FILE}")
-
-    with open(FORMATS_FILE, encoding="utf-8") as fh:
-        data = json.load(fh)
-
-    return {k: v for k, v in data.items() if not k.startswith("_")}
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 2 — LOW-LEVEL FILE UTILITIES
-# ══════════════════════════════════════════════════════════════════════════════
-
-_ENCODINGS = ["utf-8-sig", "utf-8", "latin-1"]   # tried in order
+_ENCODINGS = ["utf-8-sig", "utf-8", "latin-1"]
 
 
 def _detect_encoding(path: str) -> str:
-    """
-    Return the first encoding in _ENCODINGS that can decode the file's
-    first 8 KB without errors.  Falls back to 'latin-1' (which never raises).
-    """
+    """Return the first encoding that can decode the file's first 8 KB."""
     sample = open(path, "rb").read(8192)
     for enc in _ENCODINGS:
         try:
@@ -152,802 +73,749 @@ def _detect_encoding(path: str) -> str:
     return "latin-1"
 
 
-def _read_preamble(path: str, n: int = 20) -> str:
-    """Return the first n lines as a single lowercased string."""
-    enc = _detect_encoding(path)
-    lines = []
-    try:
-        with open(path, encoding=enc, errors="replace") as fh:
-            for _, line in zip(range(n), fh):
-                lines.append(line.lower())
-    except OSError:
-        pass
-    return "\n".join(lines)
-
-
-def _find_header_row(path: str, search_names: list,
-                     require_all: bool = False) -> int:
-    """
-    Scan the file line-by-line and return the index of the header row.
-
-    require_all=False (default, used for auto-detection):
-        Return the first line that contains ANY of the search_names as a
-        standalone CSV field (surrounded by comma / start / end of line).
-
-    require_all=True (used when loading specific columns):
-        Return the first line where ALL search_names appear — either as
-        standalone fields OR anywhere as a substring (fallback for quoted
-        fields whose names contain internal commas, e.g. HOBO loggers).
-
-    Using AND logic (require_all=True) prevents false matches like the
-    Additel 286 preamble row "REF1,,,,," which contains REF1 as a field
-    but not "Step Time" — only the real header row contains both.
-
-    Returns 0 if no match is found.
-    """
-    enc = _detect_encoding(path)
-
-    # Build field-boundary patterns (matches name as a standalone CSV token)
-    field_patterns = [
-        re.compile(
-            r'(?:^|,)\s*"?' + re.escape(s.lower()) + r'"?\s*(?:,|$)',
-            re.IGNORECASE,
-        )
-        for s in search_names if s
-    ]
-
-    lines_cache = []
-    try:
-        with open(path, encoding=enc, errors="replace") as fh:
-            for i, line in enumerate(fh):
-                stripped = line.strip()
-                lines_cache.append(stripped)
-
-                if require_all:
-                    # All names must match as fields on this line
-                    if all(p.search(stripped) for p in field_patterns):
-                        return i
-                else:
-                    # Any name matches as a field → done
-                    if any(p.search(stripped) for p in field_patterns):
-                        return i
-    except OSError:
-        pass
-
-    # ── Fallback: substring matching (handles quoted fields with commas) ──────
-    if require_all:
-        lower_names = [s.lower() for s in search_names if s]
-        for i, line in enumerate(lines_cache):
-            if all(name in line.lower() for name in lower_names):
-                return i
-
-    return 0
-
-
-def _find_column(columns, target: str) -> str:
-    """
-    Locate a column in a DataFrame/Index using three increasingly loose rules:
-      1. Exact match
-      2. Case-insensitive exact match
-      3. Any column whose name starts with `target` (case-insensitive)
-
-    Returns the matched column name, or None if nothing matches.
-
-    This handles HOBO's variable-suffix column names such as
-    'Temp, °C (LGR S/N: 22414606, SEN S/N: 22414606)' when the registry
-    stores just 'Temp, °C'.
-    """
-    col_list = list(columns)
-    # Exact
-    if target in col_list:
-        return target
-    # Case-insensitive exact
-    tl = target.lower()
-    for c in col_list:
-        if c.lower() == tl:
-            return c
-    # Starts-with
-    for c in col_list:
-        if c.lower().startswith(tl):
-            return c
-    return None
-
-
-def _read_tabular(path: str, skiprows: int = 0, **kwargs) -> pd.DataFrame:
-    """
-    Read a delimited data file (.csv or .txt) with automatic encoding and
-    separator detection.
-
-    Encoding is detected by _detect_encoding().
-    Separator is inferred from the first non-skipped data line:
-      comma → default; tab → used if tab count exceeds comma count.
-    All extra kwargs are forwarded to pd.read_csv().
-    """
-    enc = _detect_encoding(path)
-    sep = ","
+def _sniff_separator(path: str, enc: str, skiprows: int) -> str:
+    """Guess the delimiter by comparing comma vs tab counts on a data line."""
     try:
         with open(path, encoding=enc, errors="replace") as fh:
             for _ in range(skiprows):
                 fh.readline()
-            sample_line = fh.readline()
-        if sample_line.count("\t") > sample_line.count(","):
-            sep = "\t"
+            line = fh.readline()
+        return "\t" if line.count("\t") > line.count(",") else ","
     except OSError:
-        pass
-    return pd.read_csv(path, skiprows=skiprows, sep=sep,
-                       encoding=enc, **kwargs)
+        return ","
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 3 — FORMAT AUTO-DETECTION
-# ══════════════════════════════════════════════════════════════════════════════
-
-_TEMP_KEYWORDS    = ["temperature", "temp", "\u00b0c", "\u00b0f",
-                      "degc", "degf", "celsius", "fahrenheit"]
-_COMBINED_TS_KEYS = ["date/time", "datetime", "timestamp",
-                      "date & time", "date-time", "date time"]
-
-
-def _infer_dayfirst(date_values) -> bool:
+def _score_header_line(fields: list) -> int:
     """
-    Inspect up to 20 date strings to decide whether the day comes first.
-    Returns True (DD/MM) if any first component exceeds 12; False (MM/DD)
-    if any second component exceeds 12; False (default) if ambiguous.
+    Heuristic: how likely is this row to be the real column-header row?
+
+    A header row tends to have several short, non-numeric, non-empty labels.
+    Data rows have numbers; metadata rows have mostly empty cells. We reward
+    rows with multiple distinct text labels and punish rows that are mostly
+    numeric or mostly blank.
     """
-    for val in list(date_values)[:20]:
-        parts = re.split(r"[/\-.]", str(val).strip().split()[0])
-        if len(parts) >= 2:
-            try:
-                first, second = int(parts[0]), int(parts[1])
-                if first  > 12: return True
-                if second > 12: return False
-            except (ValueError, IndexError):
-                continue
-    return False
+    non_empty = [f.strip() for f in fields if f and f.strip()]
+    if len(non_empty) < 2:
+        return 0
+
+    text_labels = 0
+    numeric_cells = 0
+    for f in non_empty:
+        if re.fullmatch(r"[-+]?\d*\.?\d+([eE][-+]?\d+)?", f.strip()):
+            numeric_cells += 1
+        elif len(f) <= 40 and re.search(r"[A-Za-z]", f):
+            text_labels += 1
+
+    return text_labels * 2 - numeric_cells * 3
 
 
-def _read_preamble_xlsx(path: str, n: int = 100) -> str:
+def _candidate_header_rows(path: str, enc: str, max_scan: int = 60):
     """
-    Read the first n rows of every sheet in an Excel workbook as a single
-    lowercased string for signature matching.
+    Return a list of (row_index, header_score) for every plausible header row
+    in the first `max_scan` lines, best score first. A caller then validates
+    each candidate against the data beneath it and keeps the first that works.
 
-    Scanning all sheets (not just the active one) is necessary for workbooks
-    like the HOBO Wireless export, which stores device metadata on a separate
-    "Details" sheet while data lives on a "Data" sheet.  The signature text
-    that uniquely identifies the brand ("Series : Temperature , °C") only
-    appears on Details, so reading only the active (Data) sheet would miss it.
+    Returning ALL candidates (not just the single best-scoring row) is what
+    lets us handle files with more than one header-like row -- e.g. the Elitech
+    logger has a "Channel,Min,Max,..." summary block above the real
+    "Sample,Temp (C),Date Time" header, and the Additel probe has metadata rows
+    above "Step Time,REF1,...". A summary block may score well structurally, but
+    only the real header is followed by parseable timestamp data.
     """
-    try:
-        import openpyxl
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        all_lines = []
-        for ws in wb.worksheets:          # iterate every sheet
-            for i, row in enumerate(ws.iter_rows(values_only=True)):
-                if i >= n:
-                    break
-                all_lines.append(
-                    ",".join(str(c) for c in row if c is not None).lower()
-                )
-        wb.close()
-        return "\n".join(all_lines)
-    except Exception:
-        return ""
-
-
-def detect_file_format(path: str, registry: dict) -> tuple:
-    """
-    Identify which registry entry describes a device file.
-
-    Returns (format_name, format_dict).
-    format_name is a registry key or "auto-detected" / "unknown".
-
-    Stage 1 — Signature matching
-        The file's first ~20 lines (or xlsx rows) are scanned for each
-        entry's signature strings (case-insensitive substring match).
-
-    Stage 2 — Column name matching
-        Header columns are compared against registry entries.  Entries
-        whose required date_col is absent are disqualified.  Highest
-        scoring entry wins.
-
-    Stage 3 — Value pattern analysis
-        For unknown brands: timestamp and temperature columns are located
-        by keyword scanning; dayfirst is inferred from date values.
-    """
-    is_xlsx = path.lower().endswith(".xlsx")
-
-    # ── Stage 1: Signature ──────────────────────────────────────────────────
-    preamble = _read_preamble_xlsx(path) if is_xlsx else _read_preamble(path)
-    for fmt_name, fmt in registry.items():
-        for sig in fmt.get("signature", []):
-            if sig.lower() in preamble:
-                return fmt_name, fmt
-
-    if is_xlsx:
-        return "unknown", {}
-
-    # ── Read header for stages 2 & 3 ────────────────────────────────────────
-    hints = []
-    for fmt in registry.values():
-        hints.extend(filter(None, [
-            fmt.get("date_col"), fmt.get("time_col"), fmt.get("value_col"),
-        ]))
-    hints += _COMBINED_TS_KEYS + ["time", "date"]
-
-    header_row = _find_header_row(path, hints, require_all=False)
-    try:
-        sample = _read_tabular(path, skiprows=header_row, nrows=5, dtype=str)
-        sample.columns = sample.columns.str.strip()
-        columns = set(sample.columns)
-    except Exception:
-        return "unknown", {}
-
-    # ── Stage 2: Column name matching ───────────────────────────────────────
-    best_score, best_name, best_fmt = 0, None, {}
-    for fmt_name, fmt in registry.items():
-        date_col  = fmt.get("date_col")
-        time_col  = fmt.get("time_col", "")
-        value_col = fmt.get("value_col", "")
-        score = 0
-
-        if date_col and date_col not in columns:
-            continue   # required split-date column absent → disqualify
-
-        if date_col and date_col in columns:  score += 3
-        if _find_column(columns, time_col):   score += 2
-        if _find_column(columns, value_col):  score += 1
-
-        if score > best_score:
-            best_score, best_name, best_fmt = score, fmt_name, fmt
-
-    if best_score > 0:
-        return best_name, best_fmt
-
-    # ── Stage 3: Value pattern analysis ─────────────────────────────────────
-    inferred = {}
-    ts_col  = next((c for c in sample.columns
-                    if any(k in c.lower() for k in _COMBINED_TS_KEYS)), None)
-    date_col = next((c for c in sample.columns
-                     if "date" in c.lower() and "time" not in c.lower()), None)
-    time_col = next((c for c in sample.columns
-                     if c.lower() == "time" or
-                     ("time" in c.lower() and "date" not in c.lower())), None)
-
-    if ts_col:
-        inferred["time_col"] = ts_col
-    elif date_col and time_col:
-        inferred["date_col"] = date_col
-        inferred["time_col"] = time_col
-        inferred["dayfirst"] = _infer_dayfirst(sample[date_col].dropna())
-    elif sample.columns.size > 0:
-        inferred["time_col"] = sample.columns[0]
-
-    val_col = next((c for c in sample.columns
-                    if any(k in c.lower() for k in _TEMP_KEYWORDS)), None)
-    if val_col is None and sample.columns.size > 1:
-        val_col = sample.columns[-1]
-
-    inferred["value_col"] = val_col
-    return "auto-detected", inferred
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 4 — FILE LOADING
-# ══════════════════════════════════════════════════════════════════════════════
-
-# Known probe column names (Additel 286 DAQ)
-_PROBE_TIME_CANDIDATES  = ["Step Time", "Time"]
-_PROBE_VALUE_CANDIDATES = ["REF1", "REF2",
-                            "Temperature (\u00b0C)", "Temperature(\u00b0C)",
-                            "Temp (\u00b0C)", "Temp(\u00b0C)", "Temperature"]
-
-
-def detect_probe_columns(path: str) -> tuple:
-    """
-    Scan a probe file and return (time_col, available_value_cols).
-
-    Finds the FIRST LINE that contains at least one time-candidate AND at
-    least one value-candidate as standalone CSV fields.  This correctly
-    skips the Additel 286 metadata rows (e.g. a lone 'REF1,,,,' row) that
-    contain only a value candidate but not a time candidate.
-
-    Returns:
-      time_col           : matched time column name, or None
-      available_value_cols: all REF/temperature columns present in that row
-    """
-    enc = _detect_encoding(path)
-
-    # Field-boundary patterns for each candidate group
-    time_pats = [
-        re.compile(r'(?:^|,)\s*"?' + re.escape(s.lower()) + r'"?\s*(?:,|$)',
-                   re.IGNORECASE)
-        for s in _PROBE_TIME_CANDIDATES
-    ]
-    value_pats = [
-        re.compile(r'(?:^|,)\s*"?' + re.escape(s.lower()) + r'"?\s*(?:,|$)',
-                   re.IGNORECASE)
-        for s in _PROBE_VALUE_CANDIDATES
-    ]
-
-    header_row = 0
+    sep = ","
     try:
         with open(path, encoding=enc, errors="replace") as fh:
-            for i, line in enumerate(fh):
-                stripped = line.strip()
-                has_time  = any(p.search(stripped) for p in time_pats)
-                has_value = any(p.search(stripped) for p in value_pats)
-                if has_time and has_value:
-                    header_row = i
-                    break
+            lines = [next(fh, None) for _ in range(max_scan)]
     except OSError:
-        pass
+        return []
 
-    try:
-        df = _read_tabular(path, skiprows=header_row, nrows=2, dtype=str)
-        df.columns = df.columns.str.strip()
-    except Exception:
-        return None, []
-
-    time_col = next((c for c in _PROBE_TIME_CANDIDATES if c in df.columns), None)
-    val_cols = [c for c in _PROBE_VALUE_CANDIDATES if c in df.columns]
-    return time_col, val_cols
-
-
-def _is_absolute_timestamp(value: str) -> bool:
-    """
-    Return True if a string looks like an absolute datetime rather than an
-    elapsed duration.
-
-    Absolute:  "2026-05-27 20:42:00.000"  "2026/05/27 20:42:00"
-    Elapsed:   "58:35.0"  "01:03:42"  "3822"
-
-    Rule: if the string contains four or more consecutive digits at the start
-    (i.e. a year), it is absolute.  Elapsed values never start with a 4-digit
-    group because even a 99-hour elapsed time is only "99:59:59".
-    """
-    return bool(re.match(r"^\d{4}", value.strip()))
-
-
-def probe_needs_start_time(path: str) -> bool:
-    """
-    Return True if the probe file uses elapsed MM:SS format and therefore
-    requires a start datetime to anchor its timestamps.
-
-    Returns False for absolute-timestamp files (most common case) and also
-    on any read error, so the UI defaults to hiding the field.
-    """
-    try:
-        time_col, _ = detect_probe_columns(path)
-        if not time_col:
-            return False
-        header_row = _find_header_row(path, [time_col], require_all=False)
-        df = _read_tabular(path, skiprows=header_row, nrows=2, dtype=str)
-        df.columns = df.columns.str.strip()
-        if time_col not in df.columns or df.empty:
-            return False
-        first_val = str(df[time_col].iloc[0]).strip()
-        return not _is_absolute_timestamp(first_val)
-    except Exception:
-        return False
-
-
-def load_probe(path: str, time_col, value_col,
-               start: datetime) -> pd.DataFrame:
-    """
-    Load the Additel 286 DAQ probe file (.csv or .txt).
-
-    Accepted time columns : "Step Time", "Time"  (auto-detected if None)
-    Accepted value columns: "REF1", "REF2", Temperature variants (auto if None)
-
-    The Additel 286 DAQ can export the Step Time column in two formats
-    depending on its settings:
-
-    Format A — Elapsed time  (e.g. "58:35.0", resets every hour)
-        Parsed to seconds, clock resets stitched, then anchored to `start`.
-        The `start` datetime you enter in the GUI is required and used.
-
-    Format B — Absolute datetime  (e.g. "2026-05-27 20:42:00.000")
-        Parsed directly as wall-clock timestamps.
-        The `start` parameter is still accepted but not needed for alignment
-        — the timestamps are already absolute.
-
-    The format is detected automatically by inspecting the first data value.
-    """
-    def _parse_elapsed(val: str) -> float:
-        val = str(val).strip()
-        # HH:MM:SS[.d]
-        m = re.fullmatch(r"(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", val)
-        if m:
-            return int(m.group(1))*3600 + int(m.group(2))*60 + float(m.group(3))
-        # MM:SS[.d]  (most common Additel 286 export)
-        m = re.fullmatch(r"(\d+):(\d{2}(?:\.\d+)?)", val)
-        if m:
-            return int(m.group(1))*60 + float(m.group(2))
-        try:
-            return float(val)
-        except ValueError:
-            raise ValueError(f"Cannot parse elapsed time: '{val}'")
-
-    # ── Auto-detect columns ──────────────────────────────────────────────────
-    auto_time, auto_values = detect_probe_columns(path)
-    if time_col  is None: time_col  = auto_time
-    if value_col is None: value_col = auto_values[0] if auto_values else None
-
-    if not time_col or not value_col:
-        auto_t2, auto_v2 = detect_probe_columns(path)
-        raise KeyError(
-            "Could not identify probe columns automatically.\n"
-            f"  Detected time candidates:  {auto_t2}\n"
-            f"  Detected value candidates: {auto_v2}\n"
-            f"  Expected time:  one of {_PROBE_TIME_CANDIDATES}\n"
-            f"  Expected value: one of {_PROBE_VALUE_CANDIDATES}"
-        )
-
-    # ── Load ─────────────────────────────────────────────────────────────────
-    header_row = _find_header_row(path,
-                                  [time_col, value_col],
-                                  require_all=True)
-    df = _read_tabular(path, skiprows=header_row, dtype=str)
-    df.columns = df.columns.str.strip()
-
-    for col in [time_col, value_col]:
-        if col not in df.columns:
-            raise KeyError(
-                f"Probe file: column '{col}' not found.\n"
-                f"  Available: {list(df.columns)}"
-            )
-
-    # Drop blank / non-data rows
-    df = df[df[time_col].notna() & (df[time_col].str.strip() != "")]
-
-    # ── Detect timestamp format from first data value ─────────────────────
-    first_val = str(df[time_col].iloc[0]).strip()
-
-    if _is_absolute_timestamp(first_val):
-        # Format B — absolute datetimes, parse directly
-        df["_abs_time"] = pd.to_datetime(df[time_col].str.strip())
-    else:
-        # Format A — elapsed MM:SS, stitch resets, anchor to start
-        if start is None:
-            raise ValueError(
-                "START_TIME_REQUIRED: This probe file uses elapsed time format "
-                "(e.g. '58:35.0') and needs a start date/time to convert to "
-                "real timestamps.\nPlease enter the test start date and time."
-            )
-        raw_s   = df[time_col].apply(_parse_elapsed)
-        offsets = (raw_s.diff() < 0).cumsum() * 3600
-        elapsed = raw_s + offsets
-        df["_abs_time"] = [start + timedelta(seconds=float(s)) for s in elapsed]
-
-    df["_value"] = pd.to_numeric(df[value_col], errors="coerce")
-    return df[["_abs_time", "_value"]].dropna()
-
-
-def _load_device_xlsx(path: str, fmt: dict) -> pd.DataFrame:
-    """
-    Load an Excel (.xlsx) device file.
-
-    Supports the following format-dict fields beyond the standard ones:
-
-      sheet : str (optional)
-          Name of the sheet that contains the data.  If omitted, the active
-          (first/default) sheet is used.  Use this when the workbook has
-          multiple sheets and the data is not on the first one — e.g. the
-          HOBO Wireless export puts data on a sheet called "Data".
-
-      time_col : str
-          The header cell text for the timestamp column, or a prefix of it.
-          Prefix matching is used so "Date-Time" matches "Date-Time (EDT)".
-
-      value_col : str
-          The header cell text for the temperature column, or a prefix of it.
-
-    Column matching uses prefix logic (startswith) so you don't need to
-    include timezone suffixes or other variable text in the registry entry.
-
-    Timestamps are used directly when openpyxl returns datetime objects
-    (Excel date cells).  String values are parsed with pandas as a fallback.
-    """
-    import openpyxl
-    time_col  = fmt.get("time_col", "Date")
-    value_col = fmt.get("value_col", "Temperature (\u00b0C)")
-    sheet     = fmt.get("sheet")          # None → use active sheet
-
-    wb = openpyxl.load_workbook(path, data_only=True)
-
-    # Select the requested sheet, or fall back to the active sheet
-    if sheet and sheet in wb.sheetnames:
-        ws = wb[sheet]
-    elif sheet:
-        wb.close()
-        raise KeyError(
-            f"XLSX file '{os.path.basename(path)}': sheet '{sheet}' not found.\n"
-            f"  Available sheets: {wb.sheetnames}\n"
-            f"  Tip: update the 'sheet' field in logger_formats.json."
-        )
-    else:
-        ws = wb.active
-
-    # Find the header row: first row where BOTH time_col and value_col match
-    # (exact match first, then prefix/startswith for columns with variable suffixes
-    #  like "Date-Time (EDT)" when the registry stores just "Date-Time")
-    def _matches(cell_text: str, target: str) -> bool:
-        t = cell_text.strip()
-        return t == target or t.startswith(target)
-
-    header_row_idx = None
-    rows = list(ws.iter_rows(values_only=True))
-    for i, row in enumerate(rows):
-        row_strs = [str(c).strip() if c is not None else "" for c in row]
-        has_time  = any(_matches(s, time_col)  for s in row_strs)
-        has_value = any(_matches(s, value_col) for s in row_strs)
-        if has_time and has_value:
-            header_row_idx = i
+    for line in lines:
+        if line and line.count("\t") > line.count(","):
+            sep = "\t"
             break
 
-    if header_row_idx is None:
-        wb.close()
-        raise KeyError(
-            f"XLSX file '{os.path.basename(path)}': could not find a header row "
-            f"containing both '{time_col}' and '{value_col}'.\n"
-            f"  Sheet searched: '{ws.title}'\n"
-            f"  All column names found: "
-            f"{[c for c in rows[0] if c is not None]}"
-        )
+    scored = []
+    for i, line in enumerate(lines):
+        if line is None:
+            break
+        fields = line.rstrip("\n").split(sep)
+        score = _score_header_line(fields)
+        if score > 0:
+            scored.append((i, score))
 
-    # Resolve actual column indices using the same prefix logic
-    headers = [str(c).strip() if c is not None else "" for c in rows[header_row_idx]]
-    time_idx  = next((i for i, h in enumerate(headers) if _matches(h, time_col)),  None)
-    value_idx = next((i for i, h in enumerate(headers) if _matches(h, value_col)), None)
+    scored.sort(key=lambda t: (-t[1], t[0]))
+    return scored
 
-    if time_idx is None or value_idx is None:
-        wb.close()
-        raise KeyError(
-            f"XLSX file '{os.path.basename(path)}': internal column resolution "
-            f"failed for '{time_col}' or '{value_col}'.\n"
-            f"  Headers: {headers}"
-        )
 
-    records = []
-    for row in rows[header_row_idx + 1:]:
-        ts  = row[time_idx]
-        val = row[value_idx]
-        if ts is None or val is None:
-            continue
-        # openpyxl returns datetime objects directly for date/time cells
-        if not isinstance(ts, datetime):
-            try:
-                ts = pd.to_datetime(str(ts))
-            except Exception:
-                continue
+def _read_csv_at(path: str, enc: str, header_row: int):
+    """Read a CSV/TXT using a specific header row index; return a clean DataFrame."""
+    sep = _sniff_separator(path, enc, header_row)
+    df = pd.read_csv(path, skiprows=header_row, sep=sep, encoding=enc,
+                     dtype=str, engine="python")
+    df.columns = [str(c).strip() for c in df.columns]
+    df = df.loc[:, [c for c in df.columns
+                    if c != "" and not str(c).startswith("Unnamed")]]
+    return df
+
+
+def read_table(path: str):
+    """
+    Read any supported file into a DataFrame of strings, auto-skipping the
+    metadata preamble. Returns (DataFrame, sheet_name_or_None).
+
+    For CSV/TXT, every candidate header row is evaluated and the one whose
+    detected timestamp column parses MOST consistently is chosen. Scoring by
+    parse-quality (not just "is a timestamp detectable") rejects metadata or
+    summary blocks that accidentally line up a few parseable values: e.g. the
+    Elitech summary block "Channel,Min,Max,..." sits above the real
+    "Sample,Temp (C),Date Time" header, and only the real header yields a column
+    that parses cleanly on every row.
+    """
+    if path.lower().endswith(".xlsx"):
+        return _read_xlsx_table(path)
+
+    enc = _detect_encoding(path)
+    candidates = _candidate_header_rows(path, enc)
+    if not candidates:
+        candidates = [(0, 0)]
+
+    fallback_df = None
+    best = None  # (quality, -header_row, df)
+
+    for header_row, _score in candidates:
         try:
-            val = float(val)
-        except (TypeError, ValueError):
+            df = _read_csv_at(path, enc, header_row)
+        except Exception:
             continue
-        records.append({"_abs_time": ts, "_value": val})
+        if df.empty or len(df.columns) < 2:
+            continue
+        if fallback_df is None:
+            fallback_df = df
+
+        tinfo = detect_time_column(df)
+        if tinfo is None:
+            continue
+
+        # Measure how well the timestamp column actually parses
+        quality = _time_quality(df, tinfo)
+        # Prefer higher quality; on ties prefer the LATER header row (deeper in
+        # the file = past the summary/metadata blocks)
+        key = (quality, header_row)
+        if best is None or key > best[0]:
+            best = (key, df, tinfo)
+
+    if best is not None:
+        return best[1], None
+    return (fallback_df if fallback_df is not None else pd.DataFrame()), None
+
+
+def _time_quality(df: pd.DataFrame, tinfo: dict) -> float:
+    """
+    Return a 0..1 quality score for a detected timestamp, used to choose
+    between competing header-row interpretations.
+
+    For absolute/split timestamps it's the fraction of rows that parsed.
+    For elapsed time it's the fraction of rows matching the MM:SS pattern.
+    A real data header scores near 1.0; a summary block that only accidentally
+    lines up a few values scores lower.
+    """
+    if tinfo["kind"] in ("absolute", "split"):
+        parsed = tinfo.get("parsed")
+        return float(parsed.notna().mean()) if parsed is not None else 0.0
+    if tinfo["kind"] == "elapsed":
+        s = df[tinfo["col"]].dropna().astype(str).str.strip()
+        if len(s) == 0:
+            return 0.0
+        return float(s.str.match(r"^\d{1,3}:\d{2}(:\d{2})?(\.\d+)?$").mean())
+    return 0.0
+
+
+def _read_xlsx_table(path: str):
+    """
+    Read an .xlsx file, choosing the sheet and header row automatically.
+
+    For each sheet, every plausible header row is tried (best score first) and
+    the first whose data has a detectable timestamp column is accepted. The
+    sheet with the most data rows under a valid header wins -- this picks the
+    real data sheet over metadata/events sheets.
+    """
+    import openpyxl
+    wb = openpyxl.load_workbook(path, data_only=True)
+
+    best = None  # (data_rows, sheet_title, df)
+    for ws in wb.worksheets:
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            continue
+
+        # Rank candidate header rows by structural score
+        scan = min(len(rows), 60)
+        scored = []
+        for i in range(scan):
+            fields = [str(c) if c is not None else "" for c in rows[i]]
+            s = _score_header_line(fields)
+            if s > 0:
+                scored.append((i, s))
+        scored.sort(key=lambda t: (-t[1], t[0]))
+        if not scored:
+            scored = [(0, 0)]
+
+        for header_idx, _s in scored:
+            headers = [str(c).strip() if c is not None else ""
+                       for c in rows[header_idx]]
+            records = rows[header_idx + 1:]
+            df = pd.DataFrame(records, columns=headers)
+            df = df.loc[:, [c for c in df.columns if c != ""]]
+            if df.empty or len(df.columns) < 2:
+                continue
+            if detect_time_column(df) is not None:
+                data_rows = len(df)
+                if best is None or data_rows > best[0]:
+                    best = (data_rows, ws.title, df)
+                break  # accepted this sheet's header; move to next sheet
 
     wb.close()
-    return pd.DataFrame(records)
+    if best is None:
+        return pd.DataFrame(), None
+    return best[2], best[1]
 
 
-def load_device(path: str, fmt: dict) -> pd.DataFrame:
+# ==============================================================================
+# SECTION 2 -- COLUMN AUTO-DETECTION
+# Identify which column is the timestamp and which is the temperature, using
+# both the column NAME and the actual VALUES.
+# ==============================================================================
+
+_NEGATIVE_VALUE_WORDS = [
+    "humid", "rh", "dew", "pressure", "mbar", "ohm", "resist",
+    "avg", "average", "std", "dev", "min", "max", "kinetic", "battery",
+    "volt", "sample", "reading", "index", "count", "host", "alarm",
+    "serial", "channel #",
+]
+_POSITIVE_VALUE_WORDS = [
+    "temp", "temperature", "celsius", "degc", "deg c", "ref1", "ref2",
+    "fahrenheit", "degf",
+]
+_TIME_WORDS = ["date", "time", "timestamp", "datetime"]
+
+
+def _series_numeric_fraction(series: pd.Series) -> float:
+    """Fraction of non-null values that parse as finite numbers."""
+    s = series.dropna().astype(str).str.strip()
+    if len(s) == 0:
+        return 0.0
+    nums = pd.to_numeric(s, errors="coerce")
+    return float(nums.notna().mean())
+
+
+def _series_temp_plausibility(series: pd.Series) -> float:
     """
-    Load a device logger file using a format dictionary from the registry
-    or from auto-detection.
-
-    Dispatches to _load_device_xlsx() for Excel files.
-    For CSV/TXT files:
-      - Skips the metadata preamble (AND-logic header detection).
-      - Uses _find_column() for prefix/startswith matching so that columns
-        whose names include variable suffixes (e.g. HOBO serial numbers)
-        are found even when the registry stores only the prefix.
-      - Builds combined timestamp string for split date+time columns.
-      - Parses timestamps; applies dayfirst or explicit format as needed.
+    Fraction of numeric values that fall in a plausible temperature range.
+    Generous band (-100..400 C) just to reject pressure (~1012) or humidity
+    that happen to be numeric but sit outside a sane deg-C window.
     """
-    # Excel files have their own loader
-    if path.lower().endswith(".xlsx") or fmt.get("xlsx"):
-        return _load_device_xlsx(path, fmt)
+    nums = pd.to_numeric(series.dropna().astype(str).str.strip(), errors="coerce")
+    nums = nums.dropna()
+    if len(nums) == 0:
+        return 0.0
+    return float(((nums >= -100) & (nums <= 400)).mean())
 
-    time_col        = fmt.get("time_col", "")
-    date_col        = fmt.get("date_col")
-    value_col       = fmt.get("value_col", "")
-    dayfirst        = fmt.get("dayfirst", False)
-    datetime_format = fmt.get("datetime_format")
 
-    # Use AND-logic so only the real header row (containing ALL key columns)
-    # is returned — prevents false matches in multi-row preambles.
-    search = [s for s in [time_col, date_col, value_col] if s]
-    header_row = _find_header_row(path, search, require_all=True)
+def _name_score(col: str, positives: list, negatives: list) -> int:
+    """Score a column name: +2 per positive word, -3 per negative word."""
+    c = col.lower()
+    score = 0
+    for w in positives:
+        if w in c:
+            score += 2
+    for w in negatives:
+        if w in c:
+            score -= 3
+    # Degree-C / degree-F symbols are strong positive signals
+    if "\u00b0c" in c or "\u00b0 c" in c:
+        score += 2
+    if "\u00b0f" in c:
+        score += 2
+    # A lone percent sign suggests humidity/RH -> negative
+    if "%" in c:
+        score -= 3
+    # Ohms symbol suggests a resistance column -> negative
+    if "\u03a9" in c:
+        score -= 3
+    return score
 
-    df = _read_tabular(path, skiprows=header_row, dtype=str)
-    df.columns = df.columns.str.strip()
 
-    # Resolve actual column names (handles prefix/startswith matching)
-    actual_time  = _find_column(df.columns, time_col)  if time_col  else None
-    actual_date  = _find_column(df.columns, date_col)  if date_col  else None
-    actual_value = _find_column(df.columns, value_col) if value_col else None
+def detect_temperature_column(df: pd.DataFrame):
+    """
+    Pick the column most likely to hold the temperature reading.
 
-    # Report clear errors if required columns are missing
-    for required, label in [(actual_time, time_col), (actual_value, value_col)]:
-        if required is None:
-            raise KeyError(
-                f"'{os.path.basename(path)}': could not find column matching "
-                f"'{label}'.\n"
-                f"  Available columns: {list(df.columns)}\n"
-                f"  Tip: check logger_formats.json for this brand's column names."
+    Combines name score, numeric fraction, and value plausibility. Returns the
+    column name, or None if nothing scores positively.
+    """
+    ranked = rank_temperature_columns(df)
+    return ranked[0][0] if ranked else None
+
+
+def rank_temperature_columns(df: pd.DataFrame):
+    """
+    Return a list of (column_name, score) for every column that could plausibly
+    be a temperature reading, best first.
+
+    This powers the GUI's value-column dropdown: the top entry is the auto
+    guess, and the rest are offered as overrides ordered by likelihood. A
+    column qualifies if it is mostly numeric; it is then scored by how
+    temperature-like its name is and how many values fall in a sane deg-C band.
+    """
+    scored = []
+    for col in df.columns:
+        num = _series_numeric_fraction(df[col])
+        if num < 0.6:
+            continue  # text columns can't be readings
+        name = _name_score(col, _POSITIVE_VALUE_WORDS, _NEGATIVE_VALUE_WORDS)
+        plaus = _series_temp_plausibility(df[col])
+        score = name * 3 + plaus * 4 + num
+        scored.append((col, score))
+    scored.sort(key=lambda t: -t[1])
+    # Keep only columns with a non-negative score so we don't offer, say, a
+    # humidity column as a temperature option unless nothing better exists.
+    positive = [(c, s) for c, s in scored if s > 0]
+    return positive if positive else scored
+
+
+def _looks_like_elapsed(series: pd.Series) -> bool:
+    """True if values look like MM:SS or HH:MM:SS elapsed time."""
+    s = series.dropna().astype(str).str.strip().head(20)
+    if len(s) == 0:
+        return False
+    hits = s.str.match(r"^\d{1,3}:\d{2}(:\d{2})?(\.\d+)?$")
+    return float(hits.mean()) > 0.7
+
+
+def _parse_datetime_series(series: pd.Series, _cache={}):
+    """
+    Try to parse a column as datetimes. Returns a parsed datetime Series (NaT
+    for failures) or None if the column clearly isn't datetimes.
+
+    Performance: a small sample is parsed FIRST. If the sample fails to parse,
+    the column is rejected immediately without running pandas' expensive
+    dateutil fallback over every one of (potentially) tens of thousands of
+    rows. Only columns that look promising on the sample are parsed in full.
+    Results are cached by Series identity so repeated calls are free.
+    """
+    import warnings
+
+    raw = series.dropna()
+    if len(raw) == 0:
+        return None
+
+    cache_key = (id(series), len(series))
+    if cache_key in _cache:
+        return _cache[cache_key]
+
+    def _store(val):
+        if len(_cache) > 256:
+            _cache.clear()
+        _cache[cache_key] = val
+        return val
+
+    # Native datetime objects (Excel) -- cheap, handle directly
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return _store(pd.to_datetime(series, errors="coerce"))
+    if raw.map(lambda v: isinstance(v, datetime)).mean() > 0.5:
+        return _store(pd.to_datetime(series, errors="coerce"))
+
+    s = series.astype(str).str.strip()
+
+    # -- FAST PRE-CHECK on a sample --------------------------------------------
+    # Reject obvious non-dates (elapsed "58:35.0", plain numbers, short codes)
+    # before paying for a full-column dateutil parse. We sample up to 25 values
+    # spread across the column and require most of them to parse.
+    sample = s.dropna()
+    if len(sample) > 25:
+        step = max(1, len(sample) // 25)
+        sample = sample.iloc[::step].head(25)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sample_parsed = pd.to_datetime(sample, errors="coerce")
+    if float(sample_parsed.notna().mean()) < 0.7:
+        return _store(None)   # sample failed -> not a datetime column
+
+    # -- Full parse (only reached for promising columns) -----------------------
+    best, best_ok = None, 0.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for kwargs in ({}, {"dayfirst": True}):
+            parsed = pd.to_datetime(s, errors="coerce", **kwargs)
+            ok = float(parsed.notna().mean())
+            if ok > best_ok:
+                best_ok, best = ok, parsed
+            if best_ok >= 0.99:
+                break
+    return _store(best if best_ok >= 0.7 else None)
+
+
+def detect_time_column(df: pd.DataFrame):
+    """
+    Identify the timestamp column and how to interpret it. Returns a dict:
+      {"kind": "absolute", "col": name, "parsed": Series}
+      {"kind": "split", "date_col": c1, "time_col": c2, "parsed": Series}
+      {"kind": "elapsed", "col": name}
+    or None if nothing usable is found.
+    """
+    cols = list(df.columns)
+
+    def name_has_time_word(c):
+        cl = c.lower()
+        return any(w in cl for w in _TIME_WORDS)
+
+    timeish = [c for c in cols if name_has_time_word(c)]
+    others = [c for c in cols if c not in timeish]
+
+    # 1. Single absolute-datetime column
+    for col in timeish + others:
+        parsed = _parse_datetime_series(df[col])
+        if parsed is not None and parsed.notna().mean() >= 0.7:
+            return {"kind": "absolute", "col": col, "parsed": parsed}
+
+    # 2. Split Date + Time columns
+    date_like = [c for c in cols if "date" in c.lower() and "time" not in c.lower()]
+    time_like = [c for c in cols if c.lower() == "time"
+                 or ("time" in c.lower() and "date" not in c.lower())]
+    for dcol in date_like:
+        for tcol in time_like:
+            combined = (df[dcol].astype(str).str.strip() + " "
+                        + df[tcol].astype(str).str.strip())
+            parsed = _parse_datetime_series(combined)
+            if parsed is not None and parsed.notna().mean() >= 0.7:
+                return {"kind": "split", "date_col": dcol, "time_col": tcol,
+                        "parsed": parsed}
+
+    # 3. Elapsed MM:SS column
+    for col in timeish + others:
+        if _looks_like_elapsed(df[col]):
+            return {"kind": "elapsed", "col": col}
+
+    return None
+
+
+# ==============================================================================
+# SECTION 3 -- HIGH-LEVEL LOADERS
+# ==============================================================================
+
+def _stitch_elapsed_to_abs(elapsed_str: pd.Series, start: datetime) -> pd.Series:
+    """Convert an elapsed MM:SS / HH:MM:SS column to absolute datetimes."""
+    def to_seconds(v):
+        v = str(v).strip()
+        m = re.fullmatch(r"(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", v)
+        if m:
+            return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+        m = re.fullmatch(r"(\d+):(\d{2}(?:\.\d+)?)", v)
+        if m:
+            return int(m[1]) * 60 + float(m[2])
+        return float(v)
+
+    secs = elapsed_str.apply(to_seconds)
+    offsets = (secs.diff() < 0).cumsum() * 3600
+    total = secs + offsets
+    return total.apply(lambda s: start + timedelta(seconds=float(s)))
+
+
+def analyze_file(path: str):
+    """
+    Read a file once and return everything the GUI needs to show dropdowns:
+
+        {
+          "df":            the cleaned DataFrame,
+          "sheet":         sheet name (xlsx) or None,
+          "columns":       all column names,
+          "time_info":     dict from detect_time_column (the auto guess) or None,
+          "time_guess":    display string for the guessed timestamp column,
+          "value_guess":   guessed temperature column name or None,
+          "value_options": ranked list of plausible temperature column names,
+          "needs_start":   True if the timestamp is elapsed (needs a start time),
+        }
+
+    This does all detection in a SINGLE read so the GUI doesn't re-open the file
+    for every dropdown. run_pipeline can then be told exactly which columns the
+    user selected, skipping detection entirely on the real run.
+    """
+    df, sheet = read_table(path)
+    if df.empty:
+        return {"df": df, "sheet": sheet, "columns": [], "time_info": None,
+                "time_guess": None, "value_guess": None, "value_options": [],
+                "needs_start": False}
+
+    tinfo = detect_time_column(df)
+    if tinfo is None:
+        time_guess = None
+        needs_start = False
+    elif tinfo["kind"] == "absolute":
+        time_guess = tinfo["col"]
+        needs_start = False
+    elif tinfo["kind"] == "split":
+        time_guess = f"{tinfo['date_col']} + {tinfo['time_col']}"
+        needs_start = False
+    else:  # elapsed
+        time_guess = tinfo["col"]
+        needs_start = True
+
+    ranked = rank_temperature_columns(df)
+    value_options = [c for c, _ in ranked]
+    value_guess = value_options[0] if value_options else None
+
+    return {
+        "df": df, "sheet": sheet, "columns": list(df.columns),
+        "time_info": tinfo, "time_guess": time_guess,
+        "value_guess": value_guess, "value_options": value_options,
+        "needs_start": needs_start,
+    }
+
+
+def build_series(df: pd.DataFrame, time_info: dict, value_col: str,
+                 start: datetime = None, time_col_override: str = None):
+    """
+    Turn an already-read DataFrame into the clean two-column result
+    (_abs_time, _value) using a known timestamp interpretation and a chosen
+    value column. Separated from file reading so the GUI -- which already read
+    the file in analyze_file -- doesn't have to read it again.
+
+    time_col_override : if the user picked a different timestamp column than the
+                        auto guess, pass its name here; it is re-analysed as an
+                        absolute or elapsed column.
+    """
+    # Honour a user override of the timestamp column
+    if time_col_override and (time_info is None
+                              or time_col_override != time_info.get("col")):
+        parsed = _parse_datetime_series(df[time_col_override])
+        if parsed is not None:
+            time_info = {"kind": "absolute", "col": time_col_override,
+                         "parsed": parsed}
+        elif _looks_like_elapsed(df[time_col_override]):
+            time_info = {"kind": "elapsed", "col": time_col_override}
+        else:
+            raise ValueError(
+                f"Selected time column '{time_col_override}' does not parse "
+                f"as dates or elapsed time."
             )
 
-    # Build combined timestamp string
-    if actual_date:
-        combined = df[actual_date].str.strip() + " " + df[actual_time].str.strip()
-    else:
-        combined = df[actual_time].str.strip()
+    if time_info is None:
+        raise ValueError("No timestamp column available.")
 
-    # Parse timestamps
-    if datetime_format:
-        df["_abs_time"] = pd.to_datetime(combined, format=datetime_format)
-    else:
-        df["_abs_time"] = pd.to_datetime(combined, dayfirst=dayfirst)
+    if time_info["kind"] in ("absolute", "split"):
+        abs_time = time_info["parsed"]
+    else:  # elapsed
+        if start is None:
+            raise ValueError(
+                "START_TIME_REQUIRED: this file uses elapsed time "
+                f"('{time_info['col']}') and needs a start date/time."
+            )
+        abs_time = _stitch_elapsed_to_abs(df[time_info["col"]], start)
 
-    df["_value"] = pd.to_numeric(df[actual_value], errors="coerce")
-    return df[["_abs_time", "_value"]].dropna()
+    values = pd.to_numeric(df[value_col].astype(str).str.strip(), errors="coerce")
+    out = pd.DataFrame({"_abs_time": abs_time, "_value": values}).dropna()
+    return out.sort_values("_abs_time").reset_index(drop=True)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 5 — TIME WINDOW ALIGNMENT
-# ══════════════════════════════════════════════════════════════════════════════
-
-def clip_to_probe_window(device_df: pd.DataFrame, name: str,
-                         probe_start: datetime, probe_end: datetime,
-                         log_fn=print) -> pd.DataFrame:
+def load_any(path: str, start: datetime = None, value_col: str = None,
+             time_col: str = None, log_fn=print) -> pd.DataFrame:
     """
-    Remove device rows outside [probe_start, probe_end] and report trims.
-    """
-    total = len(device_df)
-    mask  = (
-        (device_df["_abs_time"] >= probe_start) &
-        (device_df["_abs_time"] <= probe_end)
-    )
-    clipped = device_df[mask].copy()
-    dropped  = total - len(clipped)
+    Universal loader. Reads any file, auto-detects timestamp and temperature
+    columns (unless overridden), returns a DataFrame: _abs_time, _value.
 
+    value_col : force a specific temperature column (optional override)
+    time_col  : force a specific timestamp column (optional override)
+    """
+    info = analyze_file(path)
+    df = info["df"]
+    if df.empty:
+        raise ValueError(f"{os.path.basename(path)}: no tabular data found.")
+
+    tinfo = info["time_info"]
+    if tinfo is None and not time_col:
+        raise ValueError(
+            f"{os.path.basename(path)}: could not find a timestamp column.\n"
+            f"  Columns seen: {list(df.columns)}"
+        )
+
+    vcol = value_col if (value_col and value_col in df.columns) else info["value_guess"]
+    if vcol is None:
+        raise ValueError(
+            f"{os.path.basename(path)}: could not find a temperature column.\n"
+            f"  Columns seen: {list(df.columns)}"
+        )
+
+    out = build_series(df, tinfo, vcol, start=start, time_col_override=time_col)
+
+    # Build a description for the log
+    if time_col:
+        tdesc = f"'{time_col}' (override)"
+    elif tinfo and tinfo["kind"] == "split":
+        tdesc = f"'{tinfo['date_col']}' + '{tinfo['time_col']}' (split)"
+    elif tinfo and tinfo["kind"] == "elapsed":
+        tdesc = f"'{tinfo['col']}' (elapsed, anchored to {start})"
+    elif tinfo:
+        tdesc = f"'{tinfo['col']}' (absolute)"
+    else:
+        tdesc = "(none)"
+    src = f" [sheet: {info['sheet']}]" if info["sheet"] else ""
+    log_fn(f"  time {tdesc}; value '{vcol}'{src}")
+    return out
+
+
+# ==============================================================================
+# SECTION 4 -- ALIGNMENT
+# ==============================================================================
+
+def clip_to_window(df: pd.DataFrame, name: str,
+                   start: datetime, end: datetime, log_fn=print) -> pd.DataFrame:
+    """Trim rows outside [start, end]; report what was removed."""
+    before = len(df)
+    mask = (df["_abs_time"] >= start) & (df["_abs_time"] <= end)
+    out = df[mask].copy()
+    dropped = before - len(out)
     if dropped:
-        dev_start = device_df["_abs_time"].min()
-        dev_end   = device_df["_abs_time"].max()
-        early_s   = max(0.0, (probe_start - dev_start).total_seconds())
-        late_s    = max(0.0, (dev_end     - probe_end).total_seconds())
-        detail    = []
-        if early_s: detail.append(f"{early_s:.0f} s before probe start")
-        if late_s:  detail.append(f"{late_s:.0f} s after probe end")
-        log_fn(f"  \u26a0  '{name}': trimmed {dropped} row(s) "
-               f"({', '.join(detail)})")
+        early = max(0.0, (start - df["_abs_time"].min()).total_seconds())
+        late = max(0.0, (df["_abs_time"].max() - end).total_seconds())
+        bits = []
+        if early:
+            bits.append(f"{early:.0f}s before start")
+        if late:
+            bits.append(f"{late:.0f}s after end")
+        log_fn(f"  trimmed {dropped} row(s) from '{name}' ({', '.join(bits)})")
     else:
-        log_fn(f"  \u2713  '{name}': fully within probe window")
+        log_fn(f"  '{name}' fully within window")
+    return out
 
-    return clipped
 
+# ==============================================================================
+# SECTION 5 -- CHART
+# ==============================================================================
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 6 — CHART BUILDING
-# ══════════════════════════════════════════════════════════════════════════════
+def build_chart(probe_df, device_dfs, device_names, output_path):
+    """Write a self-contained interactive HTML chart."""
+    if not HAS_PLOTLY:
+        raise RuntimeError("plotly is not installed. Run: pip install plotly")
 
-def build_figure(probe_df, device_dfs, device_names):
-    """
-    Build a Plotly Figure with one trace per dataset.
-    Probe → thin line (4-s resolution, no dot markers).
-    Devices → thicker line + dot markers (1-min resolution).
-    """
     fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=probe_df["_abs_time"], y=probe_df["_value"],
-        mode="lines", name="Probe (ADT286)",
-        line=dict(width=1.5, color="#00b4d8"),
-    ))
+    if probe_df is not None and not probe_df.empty:
+        fig.add_trace(go.Scatter(
+            x=probe_df["_abs_time"], y=probe_df["_value"],
+            mode="lines", name="Probe",
+            line=dict(width=1.5, color="#00b4d8"),
+        ))
 
-    colors = [
-        "#ef233c","#f77f00","#2dc653","#9b5de5",
-        "#f15bb5","#fee440","#00bbf9","#fb5607",
-        "#e63946","#2a9d8f","#e9c46a","#264653",
-    ]
+    palette = ["#ef233c", "#f77f00", "#2dc653", "#9b5de5", "#f15bb5",
+               "#fee440", "#00bbf9", "#fb5607", "#e63946", "#2a9d8f",
+               "#e9c46a", "#264653"]
     for i, (df, name) in enumerate(zip(device_dfs, device_names)):
+        if df.empty:
+            continue
         fig.add_trace(go.Scatter(
             x=df["_abs_time"], y=df["_value"],
             mode="lines+markers", name=name,
-            line=dict(width=2, color=colors[i % len(colors)]),
-            marker=dict(size=5),
+            line=dict(width=2, color=palette[i % len(palette)]),
+            marker=dict(size=4),
         ))
 
     fig.update_layout(
-        title="Temperature \u2014 Probe + Data Loggers (Synchronized)",
+        title="Temperature -- Probe + Data Loggers (auto-synced)",
         xaxis_title="Time", yaxis_title="Temperature (\u00b0C)",
         template="plotly_dark", hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02,
                     xanchor="right", x=1),
         font=dict(family="monospace", size=12),
     )
-    return fig
+    fig.write_html(output_path)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 7 — CORE PIPELINE
-# ══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
+# SECTION 6 -- PIPELINE
+# ==============================================================================
 
-def run_pipeline(probe_path, probe_time_col, probe_value_col,
-                 start_dt, device_paths, output_path,
-                 registry, log_fn=print) -> bool:
+def run_pipeline(probe_path, start_dt, device_paths, output_path,
+                 probe_value_col=None, probe_time_col=None,
+                 device_value_cols=None, device_time_cols=None,
+                 log_fn=print) -> bool:
     """
-    Full pipeline: load probe → load & detect devices → align → chart → save.
-    Returns True on success, False on error (error is logged via log_fn).
+    Load probe + devices, align, write chart.
+
+    Column selection is automatic unless overrides are supplied:
+      probe_value_col / probe_time_col : column names for the probe
+      device_value_cols / device_time_cols : dicts keyed by device path,
+            giving the chosen value/time column for each file (from the GUI
+            dropdowns). Missing entries fall back to auto-detection.
     """
+    device_value_cols = device_value_cols or {}
+    device_time_cols = device_time_cols or {}
     try:
-        log_fn(f"Loading probe: {os.path.basename(probe_path)}")
-        probe_df = load_probe(probe_path, probe_time_col,
-                              probe_value_col, start_dt)
-        log_fn(f"  {len(probe_df):,} rows  |  "
-               f"{probe_df['_abs_time'].min():%Y-%m-%d %H:%M:%S} \u2192 "
-               f"{probe_df['_abs_time'].max():%Y-%m-%d %H:%M:%S}")
+        probe_df = None
+        if probe_path:
+            log_fn(f"Loading probe: {os.path.basename(probe_path)}")
+            probe_df = load_any(probe_path, start=start_dt,
+                                value_col=probe_value_col,
+                                time_col=probe_time_col, log_fn=log_fn)
+            log_fn(f"  {len(probe_df):,} rows | "
+                   f"{probe_df['_abs_time'].min():%Y-%m-%d %H:%M:%S} -> "
+                   f"{probe_df['_abs_time'].max():%Y-%m-%d %H:%M:%S}")
 
         device_dfs, device_names = [], []
-        for path in device_paths:
-            name = os.path.splitext(os.path.basename(path))[0]
-            fmt_name, fmt = detect_file_format(path, registry)
-            desc = registry.get(fmt_name, {}).get("description", fmt_name)
-            log_fn(f"Loading: {os.path.basename(path)}  [{desc}]")
-            df = load_device(path, fmt)
-            log_fn(f"  {len(df):,} rows  |  "
-                   f"{df['_abs_time'].min():%Y-%m-%d %H:%M:%S} \u2192 "
+        for p in device_paths:
+            name = os.path.splitext(os.path.basename(p))[0]
+            log_fn(f"Loading device: {os.path.basename(p)}")
+            df = load_any(p, start=start_dt,
+                          value_col=device_value_cols.get(p),
+                          time_col=device_time_cols.get(p), log_fn=log_fn)
+            log_fn(f"  {len(df):,} rows | "
+                   f"{df['_abs_time'].min():%Y-%m-%d %H:%M:%S} -> "
                    f"{df['_abs_time'].max():%Y-%m-%d %H:%M:%S}")
             device_dfs.append(df)
             device_names.append(name)
 
-        probe_start = probe_df["_abs_time"].min()
-        probe_end   = probe_df["_abs_time"].max()
-        log_fn(f"\nAligning to probe window: "
-               f"{probe_start:%Y-%m-%d %H:%M:%S} \u2192 "
-               f"{probe_end:%Y-%m-%d %H:%M:%S}")
+        if probe_df is not None and not probe_df.empty:
+            start = probe_df["_abs_time"].min()
+            end = probe_df["_abs_time"].max()
+            log_fn(f"\nAligning to probe window "
+                   f"{start:%Y-%m-%d %H:%M:%S} -> {end:%Y-%m-%d %H:%M:%S}")
+            device_dfs = [clip_to_window(d, n, start, end, log_fn)
+                          for d, n in zip(device_dfs, device_names)]
+            for d, n in zip(device_dfs, device_names):
+                if d.empty:
+                    log_fn(f"  WARNING: '{n}' has no overlap with the probe window.")
 
-        device_dfs = [
-            clip_to_probe_window(df, name, probe_start, probe_end, log_fn)
-            for df, name in zip(device_dfs, device_names)
-        ]
-        for df, name in zip(device_dfs, device_names):
-            if df.empty:
-                log_fn(f"  \u2717  WARNING: '{name}' has no data in probe window.")
-
-        log_fn("\nBuilding chart\u2026")
-        fig = build_figure(probe_df, device_dfs, device_names)
-        fig.write_html(output_path)
-        log_fn(f"\u2713 Done!  Chart saved to: {output_path}")
+        log_fn("\nBuilding chart...")
+        build_chart(probe_df, device_dfs, device_names, output_path)
+        log_fn(f"Done. Chart saved to: {output_path}")
         return True
 
     except Exception as exc:
         import traceback
-        log_fn(f"\n\u2717 Error: {exc}")
+        log_fn(f"\nError: {exc}")
         log_fn(traceback.format_exc())
         return False
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 8 — GRAPHICAL INTERFACE
-# ══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
+# SECTION 7 -- GRAPHICAL INTERFACE
+# ==============================================================================
 
 if HAS_TK:
     class SyncApp(tk.Tk):
-        def __init__(self, registry):
+        def __init__(self):
             super().__init__()
-            self.registry       = registry
-            self.device_paths   = []
-            self.device_formats = []
-            self.title("Probe + Logger Sync Tool")
-            self.minsize(660, 600)
-            self.resizable(True, True)
+            self.probe_path = None
+            self.probe_info = None       # analyze_file() result for the probe
+            # Each device entry: dict(path, frame, info, time_var, value_var)
+            self.device_entries = []
+            self.title("Probe + Logger Sync (Auto-Detect)")
+            self.minsize(720, 640)
             self._build_ui()
 
+        # ── UI scaffolding ────────────────────────────────────────────────────
         def _build_ui(self):
             PAD = dict(padx=8, pady=4)
 
-            # ── Probe ─────────────────────────────────────────────────────────
-            pf = ttk.LabelFrame(self, text=" Probe (Additel 286 DAQ) ")
+            # -- Probe section --
+            pf = ttk.LabelFrame(self, text=" Probe (optional) ")
             pf.pack(fill="x", padx=10, pady=(10, 4))
             pf.columnconfigure(1, weight=1)
 
@@ -955,295 +823,318 @@ if HAS_TK:
             self.probe_var = tk.StringVar()
             ttk.Entry(pf, textvariable=self.probe_var).grid(
                 row=0, column=1, sticky="ew", **PAD)
-            ttk.Button(pf, text="Browse\u2026",
+            ttk.Button(pf, text="Browse...",
                        command=self._browse_probe).grid(row=0, column=2, **PAD)
 
-            # Start time row — hidden by default, shown only when the probe
-            # file uses elapsed MM:SS format and needs anchoring.
+            # Probe column dropdowns (hidden until a probe is loaded)
+            self._p_time_label = ttk.Label(pf, text="Time column:")
+            self.p_time_var = tk.StringVar()
+            self._p_time_combo = ttk.Combobox(pf, textvariable=self.p_time_var,
+                                              state="readonly", width=28)
+            self._p_value_label = ttk.Label(pf, text="Temp column:")
+            self.p_value_var = tk.StringVar()
+            self._p_value_combo = ttk.Combobox(pf, textvariable=self.p_value_var,
+                                               state="readonly", width=28)
+
+            # Start time row (hidden unless elapsed-format probe)
             self._start_label = ttk.Label(pf, text="Start time:")
-            self.start_var    = tk.StringVar(value="")
-            self._start_entry = ttk.Entry(pf, textvariable=self.start_var,
-                                          width=22)
-            self._start_hint  = ttk.Label(pf,
-                                          text="YYYY-MM-DD HH:MM:SS  "
-                                               "(required \u2014 probe uses elapsed time)",
-                                          foreground="#e07b00")
-            # Don't grid them yet — _show_start_time() does that on demand.
+            self.start_var = tk.StringVar(value="")
+            self._start_entry = ttk.Entry(pf, textvariable=self.start_var, width=22)
+            self._start_hint = ttk.Label(
+                pf, text="YYYY-MM-DD HH:MM:SS  (needed: probe uses elapsed time)",
+                foreground="#e07b00")
+            self._probe_frame = pf
 
-            ttk.Label(pf, text="Channel:").grid(
-                row=2, column=0, sticky="w", **PAD)
-            self.probe_val_var = tk.StringVar(value="REF1")
-            self.channel_combo = ttk.Combobox(
-                pf, textvariable=self.probe_val_var,
-                values=["REF1", "REF2"], state="readonly", width=12)
-            self.channel_combo.grid(row=2, column=1, sticky="w", **PAD)
-            ttk.Label(pf, text="(auto-updated when you select a file)",
-                      foreground="gray").grid(row=2, column=2, sticky="w", **PAD)
-
-            # ── Devices ───────────────────────────────────────────────────────
-            df_ = ttk.LabelFrame(self, text=" Device Loggers ")
+            # -- Device section: scrollable list of per-file rows --
+            df_ = ttk.LabelFrame(self,
+                                 text=" Device Loggers — pick columns per file ")
             df_.pack(fill="both", expand=True, padx=10, pady=4)
 
-            cols = ("file", "format")
-            self.tree = ttk.Treeview(df_, columns=cols,
-                                     show="headings", height=7)
-            self.tree.heading("file",   text="File")
-            self.tree.heading("format", text="Format Detected")
-            self.tree.column("file",   width=280, stretch=True)
-            self.tree.column("format", width=250, stretch=True)
-            sb = ttk.Scrollbar(df_, orient="vertical",
-                               command=self.tree.yview)
-            self.tree.configure(yscrollcommand=sb.set)
-            self.tree.pack(side="left", fill="both",
-                           expand=True, padx=(8,0), pady=6)
-            sb.pack(side="right", fill="y", pady=6, padx=(0,8))
+            # A Canvas + inner Frame gives us a scrollable container of rows
+            self._canvas = tk.Canvas(df_, background="#101417",
+                                     highlightthickness=0, height=200)
+            vsb = ttk.Scrollbar(df_, orient="vertical",
+                                command=self._canvas.yview)
+            self._canvas.configure(yscrollcommand=vsb.set)
+            vsb.pack(side="right", fill="y")
+            self._canvas.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+
+            self._rows_frame = ttk.Frame(self._canvas)
+            self._rows_window = self._canvas.create_window(
+                (0, 0), window=self._rows_frame, anchor="nw")
+            self._rows_frame.bind(
+                "<Configure>",
+                lambda e: self._canvas.configure(
+                    scrollregion=self._canvas.bbox("all")))
+            self._canvas.bind(
+                "<Configure>",
+                lambda e: self._canvas.itemconfig(self._rows_window, width=e.width))
 
             bf = ttk.Frame(self)
             bf.pack(fill="x", padx=10, pady=2)
-            ttk.Button(bf, text="Add Files\u2026",
-                       command=self._add_devices).pack(side="left", padx=4)
-            ttk.Button(bf, text="Remove Selected",
-                       command=self._remove_selected).pack(side="left", padx=4)
-            ttk.Button(bf, text="Clear All",
-                       command=self._clear_devices).pack(side="left", padx=4)
+            ttk.Button(bf, text="Add Files...", command=self._add).pack(side="left", padx=4)
+            ttk.Button(bf, text="Clear All", command=self._clear).pack(side="left", padx=4)
 
-            # ── Output ────────────────────────────────────────────────────────
+            # -- Output --
             of = ttk.LabelFrame(self, text=" Output ")
             of.pack(fill="x", padx=10, pady=4)
             of.columnconfigure(1, weight=1)
-            ttk.Label(of, text="Save chart to:").grid(
-                row=0, column=0, sticky="w", **PAD)
-            self.output_var = tk.StringVar(value="chart.html")
-            ttk.Entry(of, textvariable=self.output_var).grid(
-                row=0, column=1, sticky="ew", **PAD)
-            ttk.Button(of, text="Browse\u2026",
-                       command=self._browse_output).grid(row=0, column=2, **PAD)
+            ttk.Label(of, text="Save chart to:").grid(row=0, column=0, sticky="w", **PAD)
+            self.out_var = tk.StringVar(value="chart.html")
+            ttk.Entry(of, textvariable=self.out_var).grid(row=0, column=1, sticky="ew", **PAD)
+            ttk.Button(of, text="Browse...", command=self._browse_out).grid(row=0, column=2, **PAD)
 
-            ttk.Button(self, text="\u25b6  Generate Chart",
-                       command=self._run).pack(pady=8)
+            ttk.Button(self, text="Generate Chart", command=self._run).pack(pady=8)
 
             lf = ttk.LabelFrame(self, text=" Log ")
-            lf.pack(fill="both", expand=True, padx=10, pady=(0,10))
-            self.log_box = scrolledtext.ScrolledText(
+            lf.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+            self.log = scrolledtext.ScrolledText(
                 lf, height=9, font=("Courier", 9), state="disabled",
-                background="#1e1e1e", foreground="#d4d4d4",
-                insertbackground="#d4d4d4")
-            self.log_box.pack(fill="both", expand=True, padx=4, pady=4)
-            self._log("Ready.  Select files and click \u25b6 Generate Chart.")
+                background="#1e1e1e", foreground="#d4d4d4")
+            self.log.pack(fill="both", expand=True, padx=4, pady=4)
+            self._log("Ready. Add files; columns are pre-filled with the best "
+                      "guess — change any dropdown if needed.")
 
-        def _show_start_time(self):
-            """Grid the start time row into the probe frame (row 1)."""
+        # ── probe column / start-time visibility ──────────────────────────────
+        def _show_probe_cols(self):
+            PAD = dict(padx=8, pady=4)
+            self._p_time_label.grid(row=2, column=0, sticky="w", **PAD)
+            self._p_time_combo.grid(row=2, column=1, sticky="w", **PAD)
+            self._p_value_label.grid(row=3, column=0, sticky="w", **PAD)
+            self._p_value_combo.grid(row=3, column=1, sticky="w", **PAD)
+
+        def _show_start(self):
             PAD = dict(padx=8, pady=4)
             self._start_label.grid(row=1, column=0, sticky="w", **PAD)
             self._start_entry.grid(row=1, column=1, sticky="w", **PAD)
-            self._start_hint.grid( row=1, column=2, sticky="w", **PAD)
+            self._start_hint.grid(row=1, column=2, sticky="w", **PAD)
 
-        def _hide_start_time(self):
-            """Remove the start time row from the probe frame."""
+        def _hide_start(self):
             self._start_label.grid_remove()
             self._start_entry.grid_remove()
             self._start_hint.grid_remove()
 
-        # ── File dialogs ──────────────────────────────────────────────────────
-
+        # ── probe browse + analysis ───────────────────────────────────────────
         def _browse_probe(self):
-            path = filedialog.askopenfilename(
-                title="Select Additel 286 Probe File",
-                filetypes=[("Data files","*.csv *.txt"),
-                            ("CSV","*.csv"),("Text","*.txt"),
-                            ("All","*.*")],
-            )
-            if not path:
+            p = filedialog.askopenfilename(
+                title="Select probe file",
+                filetypes=[("Data files", "*.csv *.txt *.xlsx"), ("All", "*.*")])
+            if not p:
                 return
-            self.probe_var.set(path)
-            default_out = str(Path(path).parent / "chart.html")
-            if self.output_var.get() in ("", "chart.html"):
-                self.output_var.set(default_out)
-            # Populate channel dropdown from actual file columns
+            self.probe_path = p
+            self.probe_var.set(p)
+            if self.out_var.get() in ("", "chart.html"):
+                self.out_var.set(str(Path(p).parent / "chart.html"))
             try:
-                _, val_cols = detect_probe_columns(path)
-                if val_cols:
-                    self.channel_combo["values"] = val_cols
-                    self.probe_val_var.set(val_cols[0])
-            except Exception:
-                pass
-            # Show start time field only if the probe uses elapsed MM:SS format
-            if probe_needs_start_time(path):
-                self._show_start_time()
-            else:
-                self._hide_start_time()
+                info = analyze_file(p)
+                self.probe_info = info
+                # Populate probe dropdowns
+                time_opts = self._time_options(info)
+                self._p_time_combo["values"] = time_opts
+                self.p_time_var.set(time_opts[0] if time_opts else "")
+                self._p_value_combo["values"] = info["value_options"]
+                self.p_value_var.set(info["value_guess"] or "")
+                self._show_probe_cols()
+                if info["needs_start"]:
+                    self._show_start()
+                else:
+                    self._hide_start()
+                self._log(f"Probe '{os.path.basename(p)}': time "
+                          f"'{info['time_guess']}', temp '{info['value_guess']}'")
+            except Exception as e:
+                self._log(f"Could not analyse probe: {e}")
 
-        def _add_devices(self):
+        @staticmethod
+        def _time_options(info):
+            """All columns that could serve as the timestamp, guess first."""
+            cols = list(info["columns"])
+            guess = info["time_guess"]
+            if guess and guess in cols:
+                cols = [guess] + [c for c in cols if c != guess]
+            elif guess:  # split form like "Date + Time" isn't a single column
+                cols = [guess] + cols
+            return cols
+
+        # ── device rows ───────────────────────────────────────────────────────
+        def _add(self):
             paths = filedialog.askopenfilenames(
-                title="Select Device Logger Files",
-                filetypes=[("Data files","*.csv *.txt *.xlsx"),
-                            ("CSV","*.csv"),("Text","*.txt"),
-                            ("Excel","*.xlsx"),("All","*.*")],
-            )
-            for path in paths:
-                if path in self.device_paths:
+                title="Select device files",
+                filetypes=[("Data files", "*.csv *.txt *.xlsx"), ("All", "*.*")])
+            existing = {e["path"] for e in self.device_entries}
+            for p in paths:
+                if p in existing:
                     continue
-                fmt_name, fmt = detect_file_format(path, self.registry)
-                desc = self.registry.get(fmt_name, {}).get(
-                    "description", fmt_name)
-                self.device_paths.append(path)
-                self.device_formats.append(fmt)
-                self.tree.insert("", "end", iid=path,
-                                 values=(os.path.basename(path), desc))
+                self._add_device_row(p)
 
-        def _remove_selected(self):
-            for iid in self.tree.selection():
-                self.tree.delete(iid)
-                if iid in self.device_paths:
-                    idx = self.device_paths.index(iid)
-                    self.device_paths.pop(idx)
-                    self.device_formats.pop(idx)
+        def _add_device_row(self, path):
+            """Analyse a file and add a row with two pre-filled dropdowns."""
+            try:
+                info = analyze_file(path)
+            except Exception as e:
+                self._log(f"Could not analyse {os.path.basename(path)}: {e}")
+                info = {"columns": [], "value_options": [], "value_guess": None,
+                        "time_guess": None, "needs_start": False, "time_info": None}
 
-        def _clear_devices(self):
-            self.tree.delete(*self.tree.get_children())
-            self.device_paths.clear()
-            self.device_formats.clear()
+            row = ttk.Frame(self._rows_frame)
+            row.pack(fill="x", pady=2, padx=2)
 
-        def _browse_output(self):
-            path = filedialog.asksaveasfilename(
-                title="Save Chart As",
-                defaultextension=".html",
-                filetypes=[("HTML","*.html"),("All","*.*")],
-            )
-            if path:
-                self.output_var.set(path)
+            # Filename label
+            ttk.Label(row, text=os.path.basename(path), width=26,
+                      anchor="w").pack(side="left", padx=(2, 6))
 
-        # ── Log helpers ───────────────────────────────────────────────────────
+            # Time-column dropdown
+            ttk.Label(row, text="time:").pack(side="left")
+            time_opts = self._time_options(info)
+            time_var = tk.StringVar(value=(time_opts[0] if time_opts else ""))
+            ttk.Combobox(row, textvariable=time_var, values=time_opts,
+                         state="readonly", width=18).pack(side="left", padx=(2, 8))
 
+            # Temp-column dropdown
+            ttk.Label(row, text="temp:").pack(side="left")
+            value_var = tk.StringVar(value=(info["value_guess"] or ""))
+            ttk.Combobox(row, textvariable=value_var,
+                         values=info["value_options"],
+                         state="readonly", width=18).pack(side="left", padx=(2, 8))
+
+            # Per-row remove button
+            entry = {"path": path, "frame": row, "info": info,
+                     "time_var": time_var, "value_var": value_var}
+            ttk.Button(row, text="✕", width=3,
+                       command=lambda: self._remove_row(entry)).pack(side="right", padx=2)
+
+            self.device_entries.append(entry)
+            self._log(f"Added '{os.path.basename(path)}': time "
+                      f"'{info['time_guess']}', temp '{info['value_guess']}'")
+
+        def _remove_row(self, entry):
+            entry["frame"].destroy()
+            self.device_entries.remove(entry)
+
+        def _clear(self):
+            for e in list(self.device_entries):
+                e["frame"].destroy()
+            self.device_entries.clear()
+
+        def _browse_out(self):
+            p = filedialog.asksaveasfilename(
+                title="Save chart as", defaultextension=".html",
+                filetypes=[("HTML", "*.html"), ("All", "*.*")])
+            if p:
+                self.out_var.set(p)
+
+        # ── logging ───────────────────────────────────────────────────────────
         def _log(self, msg):
             self.after(0, self._log_main, msg)
 
         def _log_main(self, msg):
-            self.log_box.configure(state="normal")
-            self.log_box.insert("end", msg + "\n")
-            self.log_box.see("end")
-            self.log_box.configure(state="disabled")
+            self.log.configure(state="normal")
+            self.log.insert("end", msg + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
 
-        # ── Run ───────────────────────────────────────────────────────────────
-
+        # ── run ───────────────────────────────────────────────────────────────
         def _run(self):
-            probe_path  = self.probe_var.get().strip()
-            output_path = self.output_var.get().strip()
-
-            if not probe_path:
-                messagebox.showwarning("Missing Input",
-                                       "Please select a probe file.")
-                return
-            if not self.device_paths:
-                messagebox.showwarning("Missing Input",
-                                       "Please add at least one device file.")
+            out = self.out_var.get().strip()
+            if not self.probe_path and not self.device_entries:
+                messagebox.showwarning("Nothing to do",
+                                       "Add a probe and/or device files first.")
                 return
 
-            # Parse start time only if the field is currently visible
             start_dt = None
             if self._start_label.winfo_ismapped():
-                start_str = self.start_var.get().strip()
-                if not start_str:
-                    messagebox.showwarning("Missing Input",
-                                           "This probe file needs a start time.\n"
-                                           "Please fill in the Start time field.")
+                s = self.start_var.get().strip()
+                if not s:
+                    messagebox.showwarning("Start time needed",
+                                           "This probe uses elapsed time; enter a start time.")
                     return
                 try:
-                    start_dt = datetime.strptime(start_str, "%Y-%m-%d %H:%M:%S")
+                    start_dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
-                    messagebox.showerror(
-                        "Invalid Input",
-                        "Start time must be YYYY-MM-DD HH:MM:SS\n"
-                        f"Got: {start_str!r}")
+                    messagebox.showerror("Invalid", "Use format YYYY-MM-DD HH:MM:SS")
                     return
 
-            self.log_box.configure(state="normal")
-            self.log_box.delete("1.0", "end")
-            self.log_box.configure(state="disabled")
+            # Gather the user's column choices
+            probe_time = self.p_time_var.get().strip() or None
+            probe_value = self.p_value_var.get().strip() or None
+            # If the chosen time column matches the auto-detected single column,
+            # pass None so the cached parse is reused (and split-form guesses,
+            # shown as "Date + Time", aren't misread as a literal column name).
+            if (self.probe_info and probe_time
+                    and probe_time == self.probe_info.get("time_guess")
+                    and self.probe_info.get("time_info")
+                    and self.probe_info["time_info"].get("col") == probe_time):
+                probe_time = None
 
-            registry = self.registry
+            device_paths = [e["path"] for e in self.device_entries]
+            dev_value = {}
+            dev_time = {}
+            for e in self.device_entries:
+                v = e["value_var"].get().strip()
+                if v:
+                    dev_value[e["path"]] = v
+                t = e["time_var"].get().strip()
+                info = e["info"]
+                # Only pass a time override when it differs from the auto single-col guess
+                if (t and info.get("time_info")
+                        and info["time_info"].get("col") != t):
+                    dev_time[e["path"]] = t
+
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
 
             def worker():
-                success = run_pipeline(
-                    probe_path      = probe_path,
-                    probe_time_col  = None,
-                    probe_value_col = self.probe_val_var.get().strip(),
-                    start_dt        = start_dt,
-                    device_paths    = list(self.device_paths),
-                    output_path     = output_path,
-                    registry        = registry,
-                    log_fn          = self._log,
-                )
-                if success:
-                    self.after(0, lambda: messagebox.showinfo(
-                        "Done", f"Chart saved to:\n{output_path}"))
+                ok = run_pipeline(
+                    self.probe_path or None, start_dt, device_paths, out,
+                    probe_value_col=probe_value, probe_time_col=probe_time,
+                    device_value_cols=dev_value, device_time_cols=dev_time,
+                    log_fn=self._log)
+                if ok:
+                    self.after(0, lambda: messagebox.showinfo("Done", f"Saved:\n{out}"))
                 else:
-                    # If the pipeline failed because start time was needed,
-                    # reveal the field so the user can fill it in and retry.
-                    self.after(0, self._check_if_start_time_needed)
+                    self.after(0, self._maybe_show_start)
 
             threading.Thread(target=worker, daemon=True).start()
 
-        def _check_if_start_time_needed(self):
-            """Show the start time field if the log contains a start-time error."""
-            log_content = self.log_box.get("1.0", "end")
-            if "START_TIME_REQUIRED" in log_content:
-                self._show_start_time()
-                self._log(
-                    "\n\u26a0  Start time required.  Fill in the field above "
-                    "and click \u25b6 Generate Chart again."
-                )
+        def _maybe_show_start(self):
+            if "START_TIME_REQUIRED" in self.log.get("1.0", "end"):
+                self._show_start()
+                self._log("\nStart time required -- fill it in above and run again.")
+
+    def launch_gui():
+        SyncApp().mainloop()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 9 — CLI FALLBACK
-# ══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
+# SECTION 8 -- CLI
+# ==============================================================================
 
-def cli_main(registry):
+def cli_main():
     import argparse
-    parser = argparse.ArgumentParser(
-        description="Sync Additel 286 probe + device loggers → HTML chart.")
-    parser.add_argument("--probe",   required=True)
-    parser.add_argument("--devices", required=True, nargs="+")
-    parser.add_argument("--start",   required=True,
-                        help='"YYYY-MM-DD HH:MM:SS"')
-    parser.add_argument("--probe-time-col",  default=None,
-                        help="Auto-detected if omitted")
-    parser.add_argument("--probe-value-col", default=None,
-                        help="Auto-detected (REF1/REF2/Temperature) if omitted")
-    parser.add_argument("--output", default="chart.html")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(
+        description="Auto-detecting probe + logger synchroniser.")
+    ap.add_argument("--probe")
+    ap.add_argument("--devices", nargs="+", default=[])
+    ap.add_argument("--start", help='"YYYY-MM-DD HH:MM:SS" (only for elapsed probe)')
+    ap.add_argument("--output", default="chart.html")
+    args = ap.parse_args()
 
-    try:
-        start_dt = datetime.strptime(args.start, "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        sys.exit(f"ERROR: --start must be YYYY-MM-DD HH:MM:SS, "
-                 f"got: {args.start!r}")
+    start_dt = None
+    if args.start:
+        try:
+            start_dt = datetime.strptime(args.start, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            sys.exit("ERROR: --start must be YYYY-MM-DD HH:MM:SS")
 
-    success = run_pipeline(
-        probe_path      = args.probe,
-        probe_time_col  = args.probe_time_col,
-        probe_value_col = args.probe_value_col,
-        start_dt        = start_dt,
-        device_paths    = args.devices,
-        output_path     = args.output,
-        registry        = registry,
-    )
-    sys.exit(0 if success else 1)
+    ok = run_pipeline(args.probe, start_dt, args.devices, args.output)
+    sys.exit(0 if ok else 1)
 
-
-# ══════════════════════════════════════════════════════════════════════════════
-# ENTRY POINT
-# ══════════════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    registry = load_registry()
-
     if HAS_TK and len(sys.argv) == 1:
-        app = SyncApp(registry)
-        app.mainloop()
+        launch_gui()
     else:
         if not HAS_TK and len(sys.argv) == 1:
-            print("tkinter unavailable.  Pass --help for CLI usage.")
+            print("tkinter unavailable; pass --help for CLI usage.")
             sys.exit(1)
-        cli_main(registry)
+        cli_main()
